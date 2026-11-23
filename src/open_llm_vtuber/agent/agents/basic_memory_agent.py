@@ -125,6 +125,31 @@ class BasicMemoryAgent(AgentInterface):
 
         self._system = system
 
+    def configure_turn(
+        self,
+        system: str,
+        tool_manager: Optional[ToolManager],
+        tool_executor: Optional[ToolExecutor],
+    ) -> None:
+        """Swap the system prompt and tool set before a turn (used by mode switching).
+
+        The agent instance is shared between sessions, so each session's ModeManager
+        calls this at the start of every one of its turns.
+        """
+        self.set_system(system)
+        self._tool_manager = tool_manager
+        self._tool_executor = tool_executor
+        if tool_manager:
+            self._formatted_tools_openai = tool_manager.get_formatted_tools("OpenAI")
+            self._formatted_tools_claude = tool_manager.get_formatted_tools("Claude")
+        else:
+            self._formatted_tools_openai = []
+            self._formatted_tools_claude = []
+        self._use_mcpp = bool(
+            tool_executor
+            and (self._formatted_tools_openai or self._formatted_tools_claude)
+        )
+
     def _add_message(
         self,
         message: Union[str, List[Dict[str, Any]]],

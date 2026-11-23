@@ -59,6 +59,9 @@ async def process_single_conversation(
             user_input, context.asr_engine, websocket_send
         )
 
+        # Apply the session's chat/game/cook mode (prompt, tools, vision frame)
+        images = context.prepare_mode_turn(images)
+
         # Create batch input
         batch_input = create_batch_input(
             input_text=input_text,

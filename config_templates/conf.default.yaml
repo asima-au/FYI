@@ -25,6 +25,21 @@ system_config:
     # Additional guidance for LLM on how to use tools
     # tool_guidance_prompt: 'tool_guidance_prompt' 
 
+  # Chat / game / cooking modes. Needs basic_memory_agent with an LLM that supports
+  # native tool calling (Claude or an OpenAI-compatible API).
+  modes_config:
+    enabled: false
+    default_mode: 'chat' # chat | game | cook
+    vision:
+      max_fps: 2.0 # frames per second accepted from the browser (extra frames are dropped)
+      diff_threshold: 0.08 # 0-1 screen change needed before the AI reacts on its own
+      commentary_cooldown_s: 12 # minimum seconds between unprompted game reactions
+      max_commentary_per_min: 3 # hard cap on unprompted reactions (vision API cost control)
+      auto_commentary: true # react to big screen changes in game mode without being asked
+    timers:
+      max_timers: 10 # cooking timers that can run at once per session
+      max_seconds: 86400 # longest allowed timer
+
 # configuration for the default character
 character_config:
   conf_name: 'mao_pro' # The name of character configuration file.

@@ -13,16 +13,19 @@ from typing import (
 from .types import ToolCallObject
 from .mcp_client import MCPClient
 from .tool_manager import ToolManager
+from ..modes.local_tools import LocalToolRegistry
 
 
 class ToolExecutor:
     def __init__(
         self,
-        mcp_client: MCPClient,
+        mcp_client: MCPClient | None,
         tool_manager: ToolManager,
+        local_tools: LocalToolRegistry | None = None,
     ):
         self._mcp_client = mcp_client
         self._tool_manager = tool_manager
+        self._local_tools = local_tools
 
     def parse_tool_call(self, call: Union[Dict[str, Any], ToolCallObject]) -> tuple:
         """Parse tool call from different formats.
@@ -318,6 +321,10 @@ class ToolExecutor:
 
         if tool_input is None:
             tool_input = {}
+
+        if self._local_tools and self._local_tools.has(tool_name):
+            result = await self._local_tools.call(tool_name, tool_input)
+            return result.is_error, result.text, {}, result.to_content_items()
 
         if not tool_info:
             logger.error(f"Tool '{tool_name}' not found in ToolManager.")

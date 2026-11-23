@@ -27,6 +27,20 @@ system_config:
     # 额外指导 LLM 如何使用工具的提示词
     # tool_guidance_prompt: 'tool_guidance_prompt' 
 
+  # 聊天 / 游戏 / 烹饪模式。需要 basic_memory_agent 和支持原生工具调用的 LLM（Claude 或兼容 OpenAI 的 API）。
+  modes_config:
+    enabled: false
+    default_mode: 'chat' # chat | game | cook
+    vision:
+      max_fps: 2.0 # 每秒接收的浏览器帧数（多余帧会被丢弃）
+      diff_threshold: 0.08 # 0-1，画面变化超过此值时 AI 才会主动评论
+      commentary_cooldown_s: 12 # 两次主动游戏评论之间的最少秒数
+      max_commentary_per_min: 3 # 每分钟主动评论上限（控制视觉 API 成本）
+      auto_commentary: true # 游戏模式下画面变化较大时自动评论
+    timers:
+      max_timers: 10 # 每个会话可同时运行的烹饪计时器数量
+      max_seconds: 86400 # 计时器最长时长
+
 # 默认角色的配置
 character_config:
   conf_name: 'mao_pro' # 角色配置文件的名称

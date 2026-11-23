@@ -27,6 +27,8 @@ from .conversations.conversation_handler import (
     handle_group_interrupt,
     handle_individual_interrupt,
 )
+from .conversations.single_conversation import process_single_conversation
+from .modes.mode_manager import Mode
 
 
 class MessageType(Enum):
@@ -43,6 +45,7 @@ class MessageType(Enum):
     CONFIG = ["fetch-configs", "switch-config"]
     CONTROL = ["interrupt-signal", "audio-play-start"]
     DATA = ["mic-audio-data"]
+    MODES = ["set-mode", "vision-frame"]
 
 
 class WSMessage(TypedDict, total=False):
@@ -56,6 +59,10 @@ class WSMessage(TypedDict, total=False):
     history_uid: Optional[str]
     file: Optional[str]
     display_text: Optional[dict]
+    mode: Optional[str]
+    image: Optional[str]
+    thumb: Optional[List[int]]
+    source: Optional[str]
 
 
 class WebSocketHandler:
@@ -95,6 +102,8 @@ class WebSocketHandler:
             "audio-play-start": self._handle_audio_play_start,
             "request-init-config": self._handle_init_config_request,
             "heartbeat": self._handle_heartbeat,
+            "set-mode": self._handle_set_mode,
+            "vision-frame": self._handle_vision_frame,
         }
 
     async def handle_new_connection(
@@ -172,6 +181,16 @@ class WebSocketHandler:
         # Send initial group status
         await self.send_group_update(websocket, client_uid)
 
+        if session_service_context.mode_manager:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "mode-changed",
+                        "mode": session_service_context.mode_manager.mode.value,
+                    }
+                )
+            )
+
         # Start microphone
         await websocket.send_text(json.dumps({"type": "control", "text": "start-mic"}))
 
@@ -199,6 +218,15 @@ class WebSocketHandler:
             send_text=send_text,
             client_uid=client_uid,
         )
+        session_service_context.system_prompt = self.default_context_cache.system_prompt
+
+        async def on_system_event(text: str, images: Optional[List[dict]]) -> None:
+            self._schedule_system_event(client_uid, text, images)
+
+        async def on_mode_change(mode: Mode) -> None:
+            await send_text(json.dumps({"type": "mode-changed", "mode": mode.value}))
+
+        session_service_context.init_modes(on_system_event, on_mode_change)
         return session_service_context
 
     async def handle_websocket_communication(
@@ -297,6 +325,9 @@ class WebSocketHandler:
             send_group_update=self.send_group_update,
         )
 
+        # Grab the context before removing it so its resources can be closed
+        context = self.client_contexts.get(client_uid)
+
         # Clean up other client data
         self.client_connections.pop(client_uid, None)
         self.client_contexts.pop(client_uid, None)
@@ -307,8 +338,7 @@ class WebSocketHandler:
                 task.cancel()
             self.current_conversation_tasks.pop(client_uid, None)
 
-        # Call context close to clean up resources (e.g., MCPClient)
-        context = self.client_contexts.get(client_uid)
+        # Call context close to clean up resources (e.g., MCPClient, mode timers)
         if context:
             await context.close()
 
@@ -528,6 +558,85 @@ class WebSocketHandler:
             broadcast_to_group=self.broadcast_to_group,
         )
 
+    async def _handle_set_mode(
+        self, websocket: WebSocket, client_uid: str, data: WSMessage
+    ) -> None:
+        """Switch chat/game/cook mode from the UI."""
+        context = self.client_contexts[client_uid]
+        if not context.mode_manager:
+            await websocket.send_text(
+                json.dumps({"type": "error", "message": "Modes are not enabled."})
+            )
+            return
+        mode = str(data.get("mode", "")).lower()
+        if mode not in Mode._value2member_map_:
+            await websocket.send_text(
+                json.dumps({"type": "error", "message": f"Unknown mode: {mode}"})
+            )
+            return
+        if not await context.mode_manager.set_mode(mode):
+            await websocket.send_text(
+                json.dumps({"type": "mode-changed", "mode": mode})
+            )
+
+    async def _handle_vision_frame(
+        self, websocket: WebSocket, client_uid: str, data: WSMessage
+    ) -> None:
+        """Receive a throttled screen/camera frame for GAME or COOK mode."""
+        context = self.client_contexts[client_uid]
+        if not context.mode_manager:
+            return
+        await context.mode_manager.on_frame(
+            data.get("image", ""), data.get("thumb"), data.get("source", "screen")
+        )
+
+    def _schedule_system_event(
+        self, client_uid: str, text: str, images: Optional[List[dict]]
+    ) -> None:
+        """Run a server-initiated turn (timer alert, screen reaction) without blocking."""
+        task = asyncio.create_task(self._run_system_event(client_uid, text, images))
+        task.add_done_callback(_log_task_error)
+
+    async def _run_system_event(
+        self, client_uid: str, text: str, images: Optional[List[dict]]
+    ) -> None:
+        is_screen_reaction = images is not None
+        # Never cut the avatar off: timer alerts wait for the reply in progress,
+        # screen reactions are dropped because they would be stale by then.
+        while True:
+            running = self.current_conversation_tasks.get(client_uid)
+            if not running or running.done():
+                break
+            if is_screen_reaction:
+                return
+            try:
+                await asyncio.shield(running)
+            except asyncio.CancelledError:
+                if not running.cancelled():
+                    raise  # this waiter itself was cancelled
+            except Exception:
+                pass  # the reply failed; its own handler reported it
+
+        context = self.client_contexts.get(client_uid)
+        websocket = self.client_connections.get(client_uid)
+        if not context or not websocket:
+            return
+        group = self.chat_group_manager.get_client_group(client_uid)
+        if group and len(group.members) > 1:
+            logger.debug("Skipping mode system event during a group conversation")
+            return
+
+        self.current_conversation_tasks[client_uid] = asyncio.create_task(
+            process_single_conversation(
+                context=context,
+                websocket_send=websocket.send_text,
+                client_uid=client_uid,
+                user_input=text,
+                images=images,
+                metadata={"proactive_speak": True, "skip_history": True},
+            )
+        )
+
     async def _handle_fetch_configs(
         self, websocket: WebSocket, client_uid: str, data: WSMessage
     ) -> None:
@@ -610,3 +719,8 @@ class WebSocketHandler:
             await websocket.send_json({"type": "heartbeat-ack"})
         except Exception as e:
             logger.error(f"Error sending heartbeat acknowledgment: {e}")
+
+
+def _log_task_error(task: asyncio.Task) -> None:
+    if not task.cancelled() and task.exception():
+        logger.error(f"Mode system event failed: {task.exception()}")

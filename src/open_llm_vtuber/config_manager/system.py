@@ -2,6 +2,7 @@
 from pydantic import Field, model_validator
 from typing import Dict, ClassVar
 from .i18n import I18nMixin, Description
+from .modes import ModesConfig
 
 
 class SystemConfig(I18nMixin):
@@ -13,6 +14,7 @@ class SystemConfig(I18nMixin):
     config_alts_dir: str = Field(..., alias="config_alts_dir")
     tool_prompts: Dict[str, str] = Field(..., alias="tool_prompts")
     enable_proxy: bool = Field(False, alias="enable_proxy")
+    modes_config: ModesConfig = Field(default_factory=ModesConfig, alias="modes_config")
 
     DESCRIPTIONS: ClassVar[Dict[str, Description]] = {
         "conf_version": Description(en="Configuration version", zh="配置文件版本"),
@@ -28,6 +30,9 @@ class SystemConfig(I18nMixin):
         "enable_proxy": Description(
             en="Enable proxy mode for multiple clients",
             zh="启用代理模式以支持多个客户端使用一个 ws 连接",
+        ),
+        "modes_config": Description(
+            en="Chat / game / cooking mode settings", zh="聊天/游戏/烹饪模式设置"
         ),
     }
 

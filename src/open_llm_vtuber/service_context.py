@@ -17,6 +17,7 @@ from .mcpp.tool_manager import ToolManager
 from .mcpp.mcp_client import MCPClient
 from .mcpp.tool_executor import ToolExecutor
 from .mcpp.tool_adapter import ToolAdapter
+from .modes.mode_manager import ModeManager, ModeChangeSink, SystemEventSink
 
 from .asr.asr_factory import ASRFactory
 from .tts.tts_factory import TTSFactory
@@ -71,6 +72,9 @@ class ServiceContext:
 
         self.send_text: Callable = None
         self.client_uid: str = None
+
+        # Per-session chat/game/cook mode state (None when modes are disabled)
+        self.mode_manager: ModeManager | None = None
 
     def __str__(self):
         return (
@@ -190,6 +194,9 @@ class ServiceContext:
     async def close(self):
         """Clean up resources, especially the MCPClient."""
         logger.info("Closing ServiceContext resources...")
+        if self.mode_manager:
+            self.mode_manager.close()
+            self.mode_manager = None
         if self.mcp_client:
             logger.info(f"Closing MCPClient for context instance {id(self)}...")
             await self.mcp_client.aclose()
@@ -430,6 +437,64 @@ class ServiceContext:
             )
         else:
             logger.info("Translation already initialized with the same config.")
+
+    # ==== modes
+
+    def init_modes(
+        self,
+        on_system_event: SystemEventSink,
+        on_mode_change: ModeChangeSink | None = None,
+    ) -> None:
+        """Create this session's ModeManager if modes are enabled in the config."""
+        modes_config = self.system_config.modes_config
+        if not modes_config.enabled:
+            return
+        if not hasattr(self.agent_engine, "configure_turn"):
+            logger.warning(
+                f"Modes are enabled but agent {type(self.agent_engine).__name__} "
+                "does not support them; use basic_memory_agent."
+            )
+            return
+        self.mode_manager = ModeManager(
+            config=modes_config,
+            on_system_event=on_system_event,
+            on_mode_change=on_mode_change,
+        )
+        logger.info(f"Modes enabled, starting in {self.mode_manager.mode.value} mode.")
+
+    def prepare_mode_turn(self, images: list | None) -> list | None:
+        """Push the active mode's prompt and tools onto the agent before a turn.
+
+        Returns the images to send with the turn (a vision frame may be attached).
+        """
+        if not self.mode_manager:
+            return images
+
+        mcp_openai: list = []
+        mcp_claude: list = []
+        mcp_raw: dict = {}
+        if self.tool_manager:
+            mcp_openai = self.tool_manager.get_formatted_tools("OpenAI") or []
+            mcp_claude = self.tool_manager.get_formatted_tools("Claude") or []
+            mcp_raw = self.tool_manager.tools
+
+        openai_tools, claude_tools = self.mode_manager.tool_definitions(
+            mcp_openai, mcp_claude
+        )
+        turn_tool_manager = ToolManager(
+            formatted_tools_openai=openai_tools,
+            formatted_tools_claude=claude_tools,
+            initial_tools_dict=mcp_raw,
+        )
+        turn_executor = ToolExecutor(
+            self.mcp_client, turn_tool_manager, local_tools=self.mode_manager.tools
+        )
+        self.agent_engine.configure_turn(
+            system=f"{self.system_prompt}{self.mode_manager.mode_prompt()}",
+            tool_manager=turn_tool_manager,
+            tool_executor=turn_executor,
+        )
+        return self.mode_manager.images_for_turn(images)
 
     # ==== utils
 
