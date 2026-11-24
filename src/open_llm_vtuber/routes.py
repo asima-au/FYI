@@ -10,9 +10,16 @@ from loguru import logger
 from .service_context import ServiceContext
 from .websocket_handler import WebSocketHandler
 from .proxy_handler import ProxyHandler
+from .monetization import Monetization
+
+# Close code for a rejected login token (application range 4000-4999).
+WS_CLOSE_UNAUTHORIZED = 4401
 
 
-def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
+def init_client_ws_route(
+    default_context_cache: ServiceContext,
+    monetization: Monetization | None = None,
+) -> APIRouter:
     """
     Create and return API routes for handling the `/client-ws` WebSocket connections.
 
@@ -24,16 +31,39 @@ def init_client_ws_route(default_context_cache: ServiceContext) -> APIRouter:
     """
 
     router = APIRouter()
-    ws_handler = WebSocketHandler(default_context_cache)
+    ws_handler = WebSocketHandler(default_context_cache, monetization=monetization)
+
+    if monetization:
+
+        @router.on_event("startup")
+        async def start_stream_consumer() -> None:
+            monetization.stream.start(ws_handler.deliver_stream_event)
+
+        @router.on_event("shutdown")
+        async def stop_stream_consumer() -> None:
+            await monetization.stream.stop()
 
     @router.websocket("/client-ws")
     async def websocket_endpoint(websocket: WebSocket):
         """WebSocket endpoint for client connections"""
+        user = None
+        if monetization:
+            # Browsers cannot set headers on WebSocket requests, so the token
+            # arrives as ?token=. Keep JWT_TTL_HOURS short since URLs get logged.
+            user = monetization.auth.user_from_token(
+                websocket.query_params.get("token")
+            )
+            if user is None and monetization.settings.require_ws_auth:
+                await websocket.accept()
+                await websocket.close(
+                    code=WS_CLOSE_UNAUTHORIZED, reason="login required"
+                )
+                return
         await websocket.accept()
         client_uid = str(uuid4())
 
         try:
-            await ws_handler.handle_new_connection(websocket, client_uid)
+            await ws_handler.handle_new_connection(websocket, client_uid, user)
             await ws_handler.handle_websocket_communication(websocket, client_uid)
         except WebSocketDisconnect:
             await ws_handler.handle_disconnect(client_uid)

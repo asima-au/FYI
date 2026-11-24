@@ -17,6 +17,7 @@ from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 from .routes import init_client_ws_route, init_webtool_routes, init_proxy_route
 from .service_context import ServiceContext
 from .config_manager.utils import Config
+from .monetization import Monetization
 
 
 # Create a custom StaticFiles class that adds CORS headers
@@ -79,6 +80,12 @@ class WebSocketServer:
         )  # Use provided context or initialize a new empty one waiting to be loaded
         # It will be populated during the initialize method call
 
+        # Accounts, billing, stream events and rate limits (MONETIZATION_ENABLED).
+        # Installed before CORS so CORS stays outermost and 429s keep CORS headers.
+        self.monetization = Monetization.from_env()
+        if self.monetization:
+            self.monetization.install(self.app)
+
         # Add global CORS middleware
         self.app.add_middleware(
             CORSMiddleware,
@@ -91,7 +98,10 @@ class WebSocketServer:
         # Include routes, passing the context instance
         # The context will be populated during the initialize step
         self.app.include_router(
-            init_client_ws_route(default_context_cache=self.default_context_cache),
+            init_client_ws_route(
+                default_context_cache=self.default_context_cache,
+                monetization=self.monetization,
+            ),
         )
         self.app.include_router(
             init_webtool_routes(default_context_cache=self.default_context_cache),

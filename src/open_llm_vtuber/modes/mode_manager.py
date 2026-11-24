@@ -54,6 +54,13 @@ PROFILES: Dict[Mode, ModeProfile] = {
 
 SystemEventSink = Callable[[str, Optional[List[dict]]], Awaitable[None]]
 ModeChangeSink = Callable[[Mode], Awaitable[None]]
+# Plan checks: may this session use a mode / spend one vision call right now?
+ModeGuard = Callable[[Mode], bool]
+VisionGuard = Callable[[], bool]
+
+
+class ModeNotAllowed(Exception):
+    pass
 
 
 class ModeManager:
@@ -62,11 +69,17 @@ class ModeManager:
         config: ModesConfig,
         on_system_event: SystemEventSink,
         on_mode_change: Optional[ModeChangeSink] = None,
+        mode_guard: Optional[ModeGuard] = None,
+        vision_guard: Optional[VisionGuard] = None,
     ) -> None:
         self._config = config
         self._on_system_event = on_system_event
         self._on_mode_change = on_mode_change
+        self._mode_guard = mode_guard or (lambda mode: True)
+        self._vision_guard = vision_guard or (lambda: True)
         self.mode = Mode(config.default_mode)
+        if not self._mode_guard(self.mode):
+            self.mode = Mode.CHAT
 
         self.timers = CookingTimerTool(
             on_alert=self._timer_alert,
@@ -83,18 +96,22 @@ class ModeManager:
 
         self.tools = LocalToolRegistry()
         self.tools.register(self._switch_mode_tool())
-        for tool in self.timers.tools() + self.vision.tools():
+        for tool in self.timers.tools():
             self.tools.register(tool)
+        for tool in self.vision.tools():
+            self.tools.register(self._metered(tool))
 
         self._prompt_cache: Dict[Mode, str] = {}
 
     # ---- mode switching
 
     async def set_mode(self, mode: Mode | str) -> bool:
-        """Switch mode. Returns True if it changed."""
+        """Switch mode. Returns True if it changed. Raises ModeNotAllowed."""
         mode = Mode(mode)
         if mode == self.mode:
             return False
+        if not self._mode_guard(mode):
+            raise ModeNotAllowed(mode.value)
         previous, self.mode = self.mode, mode
         if mode not in (Mode.GAME, Mode.COOK):
             self.vision.reset()
@@ -110,7 +127,15 @@ class ModeManager:
                 return LocalToolResult(
                     f"Unknown mode '{target}'. Use chat, game or cook.", is_error=True
                 )
-            changed = await self.set_mode(target)
+            try:
+                changed = await self.set_mode(target)
+            except ModeNotAllowed:
+                return LocalToolResult(
+                    f"{target.capitalize()} mode is not included in the user's current "
+                    "plan. Tell them briefly that it needs an upgrade, and stay in the "
+                    "current mode.",
+                    is_error=True,
+                )
             if not changed:
                 return LocalToolResult(f"Already in {target} mode.")
             return LocalToolResult(
@@ -136,6 +161,21 @@ class ModeManager:
             },
             handler=handler,
         )
+
+    def _metered(self, tool: LocalTool) -> LocalTool:
+        """Wrap a vision tool so each successful look spends one vision call."""
+        inner = tool.handler
+
+        async def handler(args: dict) -> LocalToolResult:
+            if self.vision.latest_frame() is None:
+                return await inner(args)
+            if not self._vision_guard():
+                return LocalToolResult(
+                    "The user's vision allowance for today is used up.", is_error=True
+                )
+            return await inner(args)
+
+        return LocalTool(tool.name, tool.description, tool.input_schema, handler)
 
     # ---- per-turn preparation
 
@@ -164,6 +204,8 @@ class ModeManager:
         if images or not PROFILES[self.mode].attach_vision:
             return images
         frame_images = self.vision.images_for_turn()
+        if frame_images and not self._vision_guard():
+            return images
         return frame_images or images
 
     # ---- background events
@@ -181,6 +223,7 @@ class ModeManager:
             self.mode == Mode.GAME
             and self._config.vision.auto_commentary
             and self.vision.should_comment()
+            and self._vision_guard()
         ):
             self.vision.mark_commented()
             await self._on_system_event(

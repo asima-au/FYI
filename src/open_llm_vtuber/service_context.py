@@ -17,7 +17,13 @@ from .mcpp.tool_manager import ToolManager
 from .mcpp.mcp_client import MCPClient
 from .mcpp.tool_executor import ToolExecutor
 from .mcpp.tool_adapter import ToolAdapter
-from .modes.mode_manager import ModeManager, ModeChangeSink, SystemEventSink
+from .modes.mode_manager import (
+    ModeChangeSink,
+    ModeGuard,
+    ModeManager,
+    SystemEventSink,
+    VisionGuard,
+)
 
 from .asr.asr_factory import ASRFactory
 from .tts.tts_factory import TTSFactory
@@ -444,6 +450,8 @@ class ServiceContext:
         self,
         on_system_event: SystemEventSink,
         on_mode_change: ModeChangeSink | None = None,
+        mode_guard: ModeGuard | None = None,
+        vision_guard: VisionGuard | None = None,
     ) -> None:
         """Create this session's ModeManager if modes are enabled in the config."""
         modes_config = self.system_config.modes_config
@@ -459,6 +467,8 @@ class ServiceContext:
             config=modes_config,
             on_system_event=on_system_event,
             on_mode_change=on_mode_change,
+            mode_guard=mode_guard,
+            vision_guard=vision_guard,
         )
         logger.info(f"Modes enabled, starting in {self.mode_manager.mode.value} mode.")
 

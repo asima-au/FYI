@@ -28,7 +28,10 @@ from .conversations.conversation_handler import (
     handle_individual_interrupt,
 )
 from .conversations.single_conversation import process_single_conversation
-from .modes.mode_manager import Mode
+from .modes.mode_manager import Mode, ModeNotAllowed
+from .monetization import Monetization, StreamEvent, TokenBucket, User, reaction_prompt
+
+AUDIO_SAMPLE_RATE = 16000
 
 
 class MessageType(Enum):
@@ -68,8 +71,15 @@ class WSMessage(TypedDict, total=False):
 class WebSocketHandler:
     """Handles WebSocket connections and message routing"""
 
-    def __init__(self, default_context_cache: ServiceContext):
+    def __init__(
+        self,
+        default_context_cache: ServiceContext,
+        monetization: Optional[Monetization] = None,
+    ):
         """Initialize the WebSocket handler with default context"""
+        self.monetization = monetization
+        self.client_users: Dict[str, Optional[User]] = {}
+        self.client_rate_buckets: Dict[str, TokenBucket] = {}
         self.client_connections: Dict[str, WebSocket] = {}
         self.client_contexts: Dict[str, ServiceContext] = {}
         self.chat_group_manager = ChatGroupManager()
@@ -107,7 +117,7 @@ class WebSocketHandler:
         }
 
     async def handle_new_connection(
-        self, websocket: WebSocket, client_uid: str
+        self, websocket: WebSocket, client_uid: str, user: Optional[User] = None
     ) -> None:
         """
         Handle new WebSocket connection setup
@@ -120,6 +130,11 @@ class WebSocketHandler:
             Exception: If initialization fails
         """
         try:
+            self.client_users[client_uid] = user
+            if self.monetization:
+                self.client_rate_buckets[client_uid] = TokenBucket(
+                    self.monetization.settings.ws_messages_per_min
+                )
             session_service_context = await self._init_service_context(
                 websocket.send_text, client_uid
             )
@@ -226,8 +241,37 @@ class WebSocketHandler:
         async def on_mode_change(mode: Mode) -> None:
             await send_text(json.dumps({"type": "mode-changed", "mode": mode.value}))
 
-        session_service_context.init_modes(on_system_event, on_mode_change)
+        session_service_context.init_modes(
+            on_system_event, on_mode_change, *self._plan_guards(client_uid)
+        )
         return session_service_context
+
+    def _plan_guards(self, client_uid: str):
+        """(mode_guard, vision_guard) for a logged-in session, else (None, None).
+
+        Sessions without a user exist only when REQUIRE_WS_AUTH=false (trusted
+        local use), so they are not limited.
+        """
+        if not self.monetization or not self.client_users.get(client_uid):
+            return None, None
+        meter = self.monetization.meter
+
+        def mode_guard(mode: Mode) -> bool:
+            user = self._current_user(client_uid)
+            return user is not None and meter.mode_allowed(user, mode.value)
+
+        def vision_guard() -> bool:
+            user = self._current_user(client_uid)
+            return user is not None and meter.try_vision_call(user)
+
+        return mode_guard, vision_guard
+
+    def _current_user(self, client_uid: str) -> Optional[User]:
+        """The session's user re-read from storage, so tier changes apply at once."""
+        user = self.client_users.get(client_uid)
+        if user is None or not self.monetization:
+            return None
+        return self.monetization.store.get_user(user.id)
 
     async def handle_websocket_communication(
         self, websocket: WebSocket, client_uid: str
@@ -329,6 +373,8 @@ class WebSocketHandler:
         context = self.client_contexts.get(client_uid)
 
         # Clean up other client data
+        self.client_users.pop(client_uid, None)
+        self.client_rate_buckets.pop(client_uid, None)
         self.client_connections.pop(client_uid, None)
         self.client_contexts.pop(client_uid, None)
         self.received_data_buffers.pop(client_uid, None)
@@ -347,6 +393,8 @@ class WebSocketHandler:
 
     async def _cleanup_failed_connection(self, client_uid: str) -> None:
         """Clean up failed connection data"""
+        self.client_users.pop(client_uid, None)
+        self.client_rate_buckets.pop(client_uid, None)
         self.client_connections.pop(client_uid, None)
         self.client_contexts.pop(client_uid, None)
         self.received_data_buffers.pop(client_uid, None)
@@ -544,6 +592,8 @@ class WebSocketHandler:
         self, websocket: WebSocket, client_uid: str, data: WSMessage
     ) -> None:
         """Handle triggers that start a conversation"""
+        if not await self._allow_conversation(websocket, client_uid, data):
+            return
         await handle_conversation_trigger(
             msg_type=data.get("type", ""),
             data=data,
@@ -557,6 +607,47 @@ class WebSocketHandler:
             current_conversation_tasks=self.current_conversation_tasks,
             broadcast_to_group=self.broadcast_to_group,
         )
+
+    async def _allow_conversation(
+        self, websocket: WebSocket, client_uid: str, data: WSMessage
+    ) -> bool:
+        """Apply per-connection rate limits and daily voice allowances."""
+        if not self.monetization:
+            return True
+        bucket = self.client_rate_buckets.get(client_uid)
+        if bucket:
+            allowed, wait = bucket.take()
+            if not allowed:
+                self.received_data_buffers[client_uid] = np.array([])
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": f"Slow down a little - try again in {int(wait) + 1}s.",
+                        }
+                    )
+                )
+                return False
+
+        user = self._current_user(client_uid)
+        if user and data.get("type") == "mic-audio-end":
+            buffer = self.received_data_buffers.get(client_uid)
+            seconds = (len(buffer) if buffer is not None else 0) / AUDIO_SAMPLE_RATE
+            left = self.monetization.meter.voice_seconds_left(user)
+            if left is not None and left <= 0:
+                self.received_data_buffers[client_uid] = np.array([])
+                await websocket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "message": "You've used today's voice minutes. Type instead, "
+                            "or upgrade to Pro for unlimited voice.",
+                        }
+                    )
+                )
+                return False
+            self.monetization.meter.record_voice(user, seconds)
+        return True
 
     async def _handle_set_mode(
         self, websocket: WebSocket, client_uid: str, data: WSMessage
@@ -574,7 +665,19 @@ class WebSocketHandler:
                 json.dumps({"type": "error", "message": f"Unknown mode: {mode}"})
             )
             return
-        if not await context.mode_manager.set_mode(mode):
+        try:
+            changed = await context.mode_manager.set_mode(mode)
+        except ModeNotAllowed:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "message": f"{mode.capitalize()} mode needs a Pro or VIP plan.",
+                    }
+                )
+            )
+            return
+        if not changed:
             await websocket.send_text(
                 json.dumps({"type": "mode-changed", "mode": mode})
             )
@@ -597,9 +700,33 @@ class WebSocketHandler:
         task = asyncio.create_task(self._run_system_event(client_uid, text, images))
         task.add_done_callback(_log_task_error)
 
+    async def deliver_stream_event(self, event: StreamEvent) -> None:
+        """Speak one stream event on the streamer's newest session; waits until spoken."""
+        if not self.monetization:
+            return
+        target = None
+        for uid in self.client_connections:  # dicts keep insertion order
+            if self.monetization.is_stream_owner(self.client_users.get(uid)):
+                target = uid
+        if target is None:
+            logger.debug(f"No streamer session connected; dropping {event.kind} event")
+            return
+        context = self.client_contexts.get(target)
+        mode = (
+            context.mode_manager.mode.value
+            if context and context.mode_manager
+            else "chat"
+        )
+        task = await self._run_system_event(target, reaction_prompt(event, mode), None)
+        if task:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass  # interrupted or failed; move on to the next event
+
     async def _run_system_event(
         self, client_uid: str, text: str, images: Optional[List[dict]]
-    ) -> None:
+    ) -> Optional[asyncio.Task]:
         is_screen_reaction = images is not None
         # Never cut the avatar off: timer alerts wait for the reply in progress,
         # screen reactions are dropped because they would be stale by then.
@@ -608,7 +735,7 @@ class WebSocketHandler:
             if not running or running.done():
                 break
             if is_screen_reaction:
-                return
+                return None
             try:
                 await asyncio.shield(running)
             except asyncio.CancelledError:
@@ -620,13 +747,13 @@ class WebSocketHandler:
         context = self.client_contexts.get(client_uid)
         websocket = self.client_connections.get(client_uid)
         if not context or not websocket:
-            return
+            return None
         group = self.chat_group_manager.get_client_group(client_uid)
         if group and len(group.members) > 1:
             logger.debug("Skipping mode system event during a group conversation")
-            return
+            return None
 
-        self.current_conversation_tasks[client_uid] = asyncio.create_task(
+        task = self.current_conversation_tasks[client_uid] = asyncio.create_task(
             process_single_conversation(
                 context=context,
                 websocket_send=websocket.send_text,
@@ -636,6 +763,7 @@ class WebSocketHandler:
                 metadata={"proactive_speak": True, "skip_history": True},
             )
         )
+        return task
 
     async def _handle_fetch_configs(
         self, websocket: WebSocket, client_uid: str, data: WSMessage
