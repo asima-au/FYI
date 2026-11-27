@@ -18,6 +18,7 @@ from .routes import init_client_ws_route, init_webtool_routes, init_proxy_route
 from .service_context import ServiceContext
 from .config_manager.utils import Config
 from .monetization import Monetization
+from .monetization.log_redaction import install_log_redaction
 
 
 # Create a custom StaticFiles class that adds CORS headers
@@ -85,6 +86,11 @@ class WebSocketServer:
         self.monetization = Monetization.from_env()
         if self.monetization:
             self.monetization.install(self.app)
+        install_log_redaction()
+
+        @self.app.get("/healthz", include_in_schema=False)
+        async def healthz() -> dict:
+            return {"status": "ok"}
 
         # Add global CORS middleware
         self.app.add_middleware(

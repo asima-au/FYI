@@ -1,0 +1,37 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# Mic, camera and screen sharing for this site only (game mode watches the screen).
+		Permissions-Policy "microphone=(self), camera=(self), display-capture=(self), geolocation=()"
+		-Server
+	}
+
+	# Large enough for a webcam / screen frame, small enough to stop abuse.
+	request_body {
+		max_size 10MB
+	}
+
+	# WebSocket upgrades are proxied automatically.
+	reverse_proxy app:12393
+
+	# Access log without the WebSocket login token (?token=...).
+	log {
+		output stdout
+		format filter {
+			request>uri query {
+				delete token
+			}
+			request>headers>Authorization delete
+			request>headers>Cookie delete
+			wrap json
+		}
+	}
+}

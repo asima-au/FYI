@@ -77,3 +77,11 @@ openapi_*.json
 build/
 dist/
 .cache/
+
+# Secrets and runtime data never go into the image
+.env
+.env.*
+!.env.example
+data/
+deploy/conf/
+deploy/caddy_data/

@@ -1,0 +1,60 @@
+# Production stack: the VTuber server behind Caddy (automatic HTTPS).
+# Browsers only allow microphone and camera on https:// pages, so the public
+# entry point must be TLS. Run from the repository root:
+#
+#   docker compose --env-file .env -f deploy/compose.yaml up -d --build
+#
+# Only Caddy publishes ports. The app is reachable from Caddy alone.
+
+name: vtuber
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: dockerfile
+    restart: unless-stopped
+    env_file: ../.env
+    environment:
+      # Caddy is the only client, so X-Forwarded-For can be trusted.
+      TRUST_PROXY_HEADERS: "true"
+      MONETIZATION_DB_PATH: /app/data/monetization.sqlite3
+    volumes:
+      - ./conf:/app/conf # conf.yaml (+ optional live2d-models, characters, ...)
+      - models:/app/models # downloaded ASR/TTS models
+      - app_data:/app/data # accounts, subscriptions, usage (SQLite)
+      - chat_history:/app/chat_history
+    expose:
+      - "12393"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:12393/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s # first start may download models
+      retries: 3
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    environment:
+      # Only these two values reach Caddy; the app's secrets stay with the app.
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # TLS certificates: keep this volume
+      - caddy_config:/config
+
+volumes:
+  models:
+  app_data:
+  chat_history:
+  caddy_data:
+  caddy_config:
