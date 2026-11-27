@@ -77,9 +77,9 @@ class StreamEvent:
 
     @property
     def priority(self) -> float:
-        """Bigger first: money in cents, raids by viewer count, follows last."""
+        """Bigger first: money in cents, each raider worth 10 cents, follows last."""
         if self.kind == "raid":
-            return float(self.count)
+            return float(self.count) * 10
         if self.kind == "follow":
             return 0.5
         return self.amount_usd * 100

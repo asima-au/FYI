@@ -582,3 +582,9 @@ def test_http_rate_limit(mon):
             ).status_code
             == 200
         )
+
+
+def test_big_raid_outranks_small_tips():
+    raid = StreamEvent("twitch", "raid", "R", count=120)
+    assert raid.priority > StreamEvent("twitch", "bits", "A", 2.0).priority
+    assert raid.priority < StreamEvent("youtube", "donation", "B", 50).priority
